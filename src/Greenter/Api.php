@@ -7,10 +7,14 @@ namespace Greenter;
 use Greenter\Api\ApiFactory;
 use Greenter\Api\GreSender;
 use Greenter\Api\InMemoryStore;
+use Greenter\Factory\GreSenderResolver;
 use Greenter\Factory\XmlBuilderResolver;
+use Greenter\Model\Despatch\Despatch;
 use Greenter\Model\DocumentInterface;
 use Greenter\Model\Response\BaseResult;
 use Greenter\Model\Response\StatusResult;
+use Greenter\Processor\DocumentProcessor;
+use Greenter\Processor\SignedXmlSigner;
 use Greenter\Sunat\GRE\Api\AuthApi;
 use Greenter\Sunat\GRE\ApiException;
 use Greenter\Sunat\GRE\Configuration;
@@ -19,12 +23,14 @@ use GuzzleHttp\Client;
 
 class Api
 {
-    private ?ApiFactory $factory = null;
-    private ?SignedXml $signer = null;
+    private ApiFactory $factory;
+    private SignedXml $signer;
     private ?string $lastXml = null;
+    private ?XmlBuilderResolver $builderResolver = null;
+    private ?DocumentProcessor $processor = null;
 
     private array $credentials = [];
-    private array $defaaultEndpoints = [
+    private array $defaultEndpoints = [
         'auth' => 'https://api-seguridad.sunat.gob.pe/v1',
         'cpe' => 'https://api-cpe.sunat.gob.pe/v1',
     ];
@@ -32,7 +38,7 @@ class Api
     /**
      * Twig Render Options.
      */
-    private array $options = ['autoescape' => false];
+    private array $options = ['autoescape' => 'html'];
 
     /**
      * @param array|null $endpoints
@@ -41,7 +47,7 @@ class Api
      */
     public function __construct(?array $endpoints = null, ?ApiFactory $factory = null, ?SignedXml $signer = null)
     {
-        $this->factory = $factory ?? $this->createApiFactory($endpoints ?? $this->defaaultEndpoints);
+        $this->factory = $factory ?? $this->createApiFactory($endpoints ?? $this->defaultEndpoints);
         $this->signer = $signer ?? new SignedXml();
     }
 
@@ -55,6 +61,7 @@ class Api
     public function setBuilderOptions(array $options): Api
     {
         $this->options = array_merge($this->options, $options);
+        $this->getBuilderResolver()->setOptions($this->options);
 
         return $this;
     }
@@ -69,6 +76,7 @@ class Api
     {
         $this->credentials['client_id'] = $clientId;
         $this->credentials['client_secret'] = $secret;
+        $this->processor = null;
 
         return $this;
     }
@@ -86,6 +94,7 @@ class Api
     {
         $this->credentials['username'] = $ruc.$user;
         $this->credentials['password'] = $password;
+        $this->processor = null;
 
         return $this;
     }
@@ -122,12 +131,10 @@ class Api
      */
     public function send(DocumentInterface $document): ?BaseResult
     {
-        $buildResolver = new XmlBuilderResolver($this->options);
-        $builder = $buildResolver->find(get_class($document));
+        $processor = $this->getProcessor();
+        $this->lastXml = $processor->getXmlSigned($document);
 
-        $xml = $builder->build($document);
-        $this->lastXml = $this->signer->signXml($xml);
-        return $this->sendXml($document->getName(), $this->lastXml);
+        return $processor->sendXml(get_class($document), $document->getName(), $this->lastXml);
     }
 
     /**
@@ -140,9 +147,7 @@ class Api
      */
     public function sendXml(string $name, string $content): ?BaseResult
     {
-        $sender = $this->createSender();
-
-        return $sender->send($name, $content);
+        return $this->getProcessor()->sendXml(Despatch::class, $name, $content);
     }
 
     /**
@@ -160,18 +165,49 @@ class Api
     }
 
     /**
+     * Resolver de XML builders, permite registrar builders para documentos propios.
+     *
+     * @return XmlBuilderResolver
+     */
+    public function getBuilderResolver(): XmlBuilderResolver
+    {
+        if ($this->builderResolver === null) {
+            $this->builderResolver = new XmlBuilderResolver($this->options);
+        }
+
+        return $this->builderResolver;
+    }
+
+    /**
+     * Procesador de documentos (construir XML => firmar => enviar) con la configuración actual.
+     *
+     * @return DocumentProcessor
+     */
+    public function getProcessor(): DocumentProcessor
+    {
+        if ($this->processor === null) {
+            $this->processor = new DocumentProcessor(
+                $this->getBuilderResolver(),
+                new SignedXmlSigner($this->signer),
+                $this->createSenderResolver()
+            );
+        }
+
+        return $this->processor;
+    }
+
+    private function createSenderResolver(): GreSenderResolver
+    {
+        return new GreSenderResolver($this->factory, $this->credentials);
+    }
+
+    /**
      * @throws ApiException
      */
     private function createSender(): GreSender
     {
-        $api = $this->factory->create(
-            $this->credentials['client_id'],
-            $this->credentials['client_secret'],
-            $this->credentials['username'],
-            $this->credentials['password']
-        );
-
-        return new GreSender($api);
+        /** @var GreSender */
+        return $this->createSenderResolver()->find(Despatch::class);
     }
 
     private function createApiFactory(array $endpoints): ApiFactory
